@@ -6,7 +6,7 @@
 
 **Flight** is an application server for teams who want something **fast**, **boring in the good way**, and **ready for serious traffic**. You bring your own hosting—there is no lock-in to a proprietary edge or a single vendor’s deployment story. It fits **twelve-factor** style workflows: configuration via environment variables, horizontal scaling, and state kept where it belongs (for Flight, that includes **Redis** for sessions and cache-friendly layers).
 
-Think **platform-agnostic**: not framework-as-a-platform, but a clear runtime you can run wherever **Node** or **Bun** runs—VMs, Kubernetes, bare metal, your cloud of choice. The `flight` binary is the Node / Koa server. `flight-bun` is the Bun server (`Bun.serve`), and it can still mount existing Koa `router.routes()` backends while you move routes over. Flight is aimed at **hyperscale-friendly** designs (cluster workers on Node, a single Bun process with native TypeScript on the Bun path), **ephemeral** processes, and **component-shaped** backends so routes stay colocated with the features they serve. **Vue** and **React** are both supported through the same **Vite** dev and production flows (your app’s **`vite.config`** chooses the UI stack; Flight does not). Vanilla JS/TS, Preact, Lit, Svelte, Solid, and Qwik work the same way and are covered by tests: see [UI frameworks](#ui-frameworks).
+Think **platform-agnostic**: not framework-as-a-platform, but a clear runtime you can run wherever **Node**, **Bun**, or **Raku** runs—VMs, Kubernetes, bare metal, your cloud of choice. The `flight` binary is the Node / Koa server. `flight-bun` is the Bun server (`Bun.serve`), and it can still mount existing Koa `router.routes()` backends while you move routes over. `flight-raku` is the native Raku server (built on [Cro](https://cro.raku.org/) under `raku/`) for teams authoring `**/*.backend.raku` backends. Flight is aimed at **hyperscale-friendly** designs (cluster workers on Node, a single Bun process with native TypeScript on the Bun path, or a native Rakudo/Cro process on Raku), **ephemeral** processes, and **component-shaped** backends so routes stay colocated with the features they serve. **Vue** and **React** are both supported through the same **Vite** dev and production flows (your app’s **`vite.config`** chooses the UI stack; Flight does not). Vanilla JS/TS, Preact, Lit, Svelte, Solid, and Qwik work the same way and are covered by tests: see [UI frameworks](#ui-frameworks).
 
 Flight is **open source** from **[ThoughtPivot](https://github.com/thoughtpivot)**.
 
@@ -43,7 +43,7 @@ Setup, environment variables and the backend contract: [Bun runtime](#bun-runtim
 
 ## Highlights
 
-- **Two runtimes**: **Node / Koa** (`flight`) and **Bun** (`flight-bun`). The Bun server loads TypeScript directly, exposes `GET /healthz`, and still accepts existing Koa backends
+- **Three runtimes**: **Node / Koa** (`flight`), **Bun** (`flight-bun`), and **Raku / Cro** (`flight-raku`). The Bun server loads TypeScript directly, exposes `GET /healthz`, and still accepts existing Koa backends. The Raku server (`raku/`) mirrors the Bun runtime contract with native `**/*.backend.raku` discovery
 - **Performance-focused**: Cluster mode on Node, compression, Redis-backed caching hooks, rate limiting in production
 - **Developer velocity**: **Vite** dev server with HMR on port **3001** for **Vue** or **React** (per your project’s Vite config)
 - **Composable backends**: Discover `**/*.backend.ts` (and `**/*.backend.js` on Bun) under your app root and mount them per component
@@ -600,10 +600,67 @@ The Bun limiter sits in front of every route by default. A request over the limi
 
 `GET /healthz` returns `ok`. It is answered before the other middleware, so it is not rate limited and carries no security, CORS, or compression handling. The Node server has no `/healthz` route. `FLIGHT_MAX_WORKERS` does not apply on Bun: see the cluster note above.
 
+## Raku runtime
+
+`flight-raku` is a native Raku runtime built on [Cro](https://cro.raku.org/) (`Cro::HTTP::Server`), packaged as a self-contained Raku distribution under [`raku/`](raku) with its own `META6.json`. Its module layout mirrors `src/bun/` (`Flight::App`, `Flight::Backends`, `Flight::Cache`, `Flight::Config`, `Flight::Middleware`, `Flight::Server`, `Flight::Session`, `Flight::Static`, `Flight::Store`) so the runtimes stay easy to compare.
+
+From a clone of this repo (with Rakudo and `zef` on your PATH):
+
+```bash
+zef install --deps-only --/test ./raku
+
+# development: API on :3000, Vite on :3001
+FLIGHT_MODE=development raku -Iraku/lib raku/bin/flight-raku
+
+# production: serve dist/ plus **/*.backend.raku
+FLIGHT_MODE=production raku -Iraku/lib raku/bin/flight-raku
+```
+
+Install `flight-raku` locally with `zef install ./raku`, then run `flight-raku` directly. Run the Raku test suite with `zef test --verbose ./raku` (expects Redis on `127.0.0.1:6379` for the Redis session and cache tests; CI provides it).
+
+**Backend contract (`**/*.backend.raku`)**
+
+`flight-raku` discovers `**/*.backend.raku` files under `FLIGHT_APP_HOME`, skipping `FLIGHT_EXCLUDE_PATHS` (default `node_modules,dist`). Each file evaluates to either a path-map `Hash` (mirroring the Bun route fragment contract, with `:id` path params) or a `Cro::HTTP::Router` (`route { ... }`):
+
+```raku
+use Flight::Middleware;
+
+{
+    '/api/hello' => {
+        GET => sub ($req) {
+            Flight::Response.json({ message => 'Hello from Flight!' });
+        },
+    },
+    '/api/users/:id' => {
+        GET => sub ($req) {
+            Flight::Response.json({ id => $req.params<id> });
+        },
+    },
+}
+```
+
+**Parity and scope**
+
+- Reads the same `FLIGHT_*` environment variables and defaults as `flight-bun` (`FLIGHT_MODE`, `FLIGHT_PORT`, `FLIGHT_HOSTNAME`, `FLIGHT_APP_HOME`, `FLIGHT_DIST_PATH`, `FLIGHT_EXCLUDE_PATHS`, `FLIGHT_SPA_DENY_PREFIXES`, `FLIGHT_LOGGING`, `FLIGHT_IDLE_TIMEOUT`, `FLIGHT_REDIS_URL`, `FLIGHT_CORS_*`, `FLIGHT_SECURITY_ENABLED`, `FLIGHT_HSTS*`, `FLIGHT_COMPRESS_*`, `FLIGHT_RATE_LIMIT_*`, `FLIGHT_STATIC_PREFIXES`, `FLIGHT_TRUST_PROXY`, `FLIGHT_SESSION_*`, `FLIGHT_CACHE_*`).
+- Provides the same edge middleware stack (logging, security headers, CORS + `OPTIONS` preflight, gzip compression with SSE bypass, process-local fixed-window rate limit, signed-cookie sessions, opt-in `Cache-Control: max-age` response cache, SSE streaming, production SPA `dist/` serving with `index.html` fallback, and `GET /healthz`).
+- Redis is optional (`FLIGHT_REDIS_URL`); sessions and cache degrade to in-memory if Redis is unset or unreachable.
+- Loading existing `.backend.ts` / Koa backends from Raku is out of scope.
+
+**Manual publishing to zef / fez**
+
+The `raku/` distribution is versioned alongside `package.json` and is not auto-published from CI. To publish manually to the zef ecosystem with [fez](https://raku.land/zef:tony-o/fez):
+
+```bash
+cd raku
+fez checkbuild
+fez upload
+```
+
 ## Requirements
 
 - Node.js **`^20.19.0` or `>=22.12.0`** (the `flight` binary; matches Vite 8 / ioredis 6)
 - [Bun](https://bun.sh) 1.x (only for `flight-bun` / `npm run test:bun`). CI runs Bun 1.4.3, and 1.4.2 has been run against the suite too.
+- [Rakudo](https://rakudo.org/) (Raku 6.d) and `zef` (only for `flight-raku` / `zef test ./raku`)
 - **Redis** (sessions, rate limit, and cache on the Node server, reached through `FLIGHT_REDIS_HOST` / `FLIGHT_REDIS_PORT`; optional on the Bun runtime, through `FLIGHT_REDIS_URL`, and never used by the Bun rate limiter)
 - **TypeScript** in your app if you author `.backend.ts` modules as TS. On Node older than 22.18, also a loader such as `tsx` (see [Loading `.backend.ts` files on Node](#loading-backendts-files-on-node)). Bun needs none.
 
@@ -611,10 +668,10 @@ The Bun limiter sits in front of every route by default. A request over the limi
 
 GitHub Actions is the only CI/publish path:
 
-| Workflow                                                         | When                                                     | What it does                                                                                                                                                                                               |
-| ---------------------------------------------------------------- | -------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`.github/workflows/ci.yml`](.github/workflows/ci.yml)           | Pull requests and pushes to `main`                       | `npm ci`, `lint:check`, `npm test` on Node 20 and 22, `npm run test:bun` on Bun 1.4.3 with a Redis 7 service, and `npm run test:frameworks` (the framework fixtures in headless Chrome) with Redis and Bun |
-| [`.github/workflows/publish.yml`](.github/workflows/publish.yml) | GitHub Release published (or manual `workflow_dispatch`) | On Node 22.14 with npm 11.5 or newer: `npm ci`, `lint:check`, `npm test`, a check that the release tag matches `package.json`, then `npm publish --access public --provenance`                             |
+| Workflow                                                         | When                                                     | What it does                                                                                                                                                                                                                                                             |
+| ---------------------------------------------------------------- | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [`.github/workflows/ci.yml`](.github/workflows/ci.yml)           | Pull requests and pushes to `main`                       | `npm ci`, `lint:check`, `npm test` on Node 20 and 22, `npm run test:bun` on Bun 1.4.3 with a Redis 7 service, `zef test --verbose ./raku` on Rakudo with a Redis 7 service, and `npm run test:frameworks` (the framework fixtures in headless Chrome) with Redis and Bun |
+| [`.github/workflows/publish.yml`](.github/workflows/publish.yml) | GitHub Release published (or manual `workflow_dispatch`) | On Node 22.14 with npm 11.5 or newer: `npm ci`, `lint:check`, `npm test`, a check that the release tag matches `package.json`, then `npm publish --access public --provenance`                                                                                           |
 
 ### One-time npm setup (Trusted Publishing)
 
