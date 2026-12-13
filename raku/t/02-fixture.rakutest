@@ -1,0 +1,32 @@
+use v6.d;
+use Test;
+use Cro::HTTP::Client;
+use JSON::Fast;
+
+use Flight::App;
+use Flight::Config;
+
+my $fixture-dir = $*PROGRAM.parent.parent.parent.add('test/frameworks/fixtures/raku').cleanup;
+
+if $fixture-dir.e && $fixture-dir.d {
+    my $cfg = load-config({
+        FLIGHT_MODE => 'production',
+        FLIGHT_LOGGING => 'false',
+        FLIGHT_APP_HOME => $fixture-dir.Str,
+    });
+    my $server = open-flight($cfg, port => 0, hostname => '127.0.0.1');
+    LEAVE { try $server.stop; }
+
+    my $url = "http://127.0.0.1:{$server.port}";
+    my $res = await Cro::HTTP::Client.get("$url/api/hello");
+    is $res.status, 200, 'fixture GET /api/hello returns 200';
+    is-deeply from-json(await $res.body-text), { message => 'Hello from Flight + Raku' }, 'fixture JSON payload matches';
+
+    my $health = await Cro::HTTP::Client.get("$url/healthz");
+    is $health.status, 200, 'fixture GET /healthz returns 200';
+    is (await $health.body-text), 'ok', 'fixture /healthz body is ok';
+} else {
+    skip-rest 'repository framework fixture directory not present';
+}
+
+done-testing;

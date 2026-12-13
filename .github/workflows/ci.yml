@@ -71,6 +71,32 @@ jobs:
             - name: Test
               run: npm run test:bun
 
+    test-raku:
+        name: Test (Raku)
+        runs-on: ubuntu-latest
+        services:
+            redis:
+                image: redis:7
+                ports:
+                    - 6379:6379
+                options: >-
+                    --health-cmd "redis-cli ping"
+                    --health-interval 10s
+                    --health-timeout 5s
+                    --health-retries 5
+        steps:
+            - name: Checkout
+              uses: actions/checkout@v4
+
+            - name: Setup Raku
+              uses: Raku/setup-raku@v1
+
+            - name: Install Raku dependencies
+              run: zef install --deps-only --/test ./raku
+
+            - name: Test
+              run: zef test --verbose ./raku
+
     test-frameworks:
         name: Test (Frameworks)
         runs-on: ubuntu-latest

@@ -1,0 +1,32 @@
+{
+    "name": "Flight",
+    "version": "3.0.2",
+    "auth": "zef:thoughtpivot",
+    "api": "1",
+    "description": "Native Raku runtime for Flight (flight-raku), built on Cro",
+    "authors": ["Dan Stephenson <ispyhumanfly@gmail.com>"],
+    "license": "Apache-2.0",
+    "raku": "6.d",
+    "depends": [
+        "Cro::HTTP",
+        "Compress::Zlib",
+        "Crypt::Random",
+        "Digest::HMAC",
+        "JSON::Fast",
+        "MIME::Base64",
+        "OpenSSL"
+    ],
+    "test-depends": ["Test"],
+    "provides": {
+        "Flight::App": "lib/Flight/App.rakumod",
+        "Flight::Backends": "lib/Flight/Backends.rakumod",
+        "Flight::Cache": "lib/Flight/Cache.rakumod",
+        "Flight::Config": "lib/Flight/Config.rakumod",
+        "Flight::Middleware": "lib/Flight/Middleware.rakumod",
+        "Flight::Server": "lib/Flight/Server.rakumod",
+        "Flight::Session": "lib/Flight/Session.rakumod",
+        "Flight::Static": "lib/Flight/Static.rakumod",
+        "Flight::Store": "lib/Flight/Store.rakumod"
+    },
+    "source-url": "https://github.com/thoughtpivot/flight.git"
+}

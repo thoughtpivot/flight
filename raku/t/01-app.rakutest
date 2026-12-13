@@ -1,0 +1,472 @@
+use v6.d;
+use Test;
+use Cro::HTTP::Client;
+use File::Directory::Tree;
+use JSON::Fast;
+
+use Flight::App;
+use Flight::Config;
+use Flight::Static;
+use Flight::Store;
+
+my @servers;
+my @temp-dirs;
+
+END {
+    for @servers -> $s {
+        try $s.stop;
+    }
+    for @temp-dirs -> $d {
+        try rmtree($d);
+    }
+}
+
+sub make-temp-dir(Str $prefix = 'flight-raku-') {
+    my $dir = $*TMPDIR.add("{$prefix}{$*PID}-{now.Rat.Num.fmt('%.6f').subst('.', '-')}-{100000.rand.Int}");
+    mkdir($dir);
+    @temp-dirs.push($dir.Str);
+    return $dir;
+}
+
+sub make-app() {
+    my $dir = make-temp-dir();
+    mktree($dir.add('dist/assets'));
+    mktree($dir.add('components/nested'));
+    mktree($dir.add('node_modules/ignored-pkg'));
+
+    $dir.add('dist/index.html').spurt('<!doctype html><title>flight-spa</title>');
+    $dir.add('dist/assets/app.js').spurt('export const x = "asset"');
+
+    # Ignored backend inside node_modules (must be skipped by default exclude-paths)
+    $dir.add('node_modules/ignored-pkg/bad.backend.raku').spurt(q:to/END/);
+        {
+            '/api/ignored' => {
+                GET => sub ($req) { Flight::Response.json({ ignored => True }) }
+            }
+        }
+        END
+
+    # Main path-map backend
+    $dir.add('ping.backend.raku').spurt(q:to/END/);
+        use Flight::Middleware;
+        {
+            '/api/ping' => {
+                GET => sub ($req) { Flight::Response.json({ ok => True }) },
+            },
+            '/api/echo' => {
+                POST => sub ($req) {
+                    my $data = await $req.body-json;
+                    Flight::Response.json({ received => $data });
+                },
+            },
+            '/api/users/:id' => {
+                GET => sub ($req) {
+                    Flight::Response.json({ id => $req.params<id> });
+                },
+            },
+            '/api/login' => {
+                POST => sub ($req) {
+                    $req.session<user> = 'ada';
+                    Flight::Response.json({ ok => True });
+                },
+            },
+            '/api/logout' => {
+                POST => sub ($req) {
+                    $req.session = ();
+                    Flight::Response.json({ ok => True });
+                },
+            },
+            '/api/me' => {
+                GET => sub ($req) {
+                    Flight::Response.json({ user => $req.session<user> // Nil });
+                },
+            },
+            '/api/cached' => {
+                GET => sub ($req) {
+                    state $calls = 0;
+                    $calls++;
+                    Flight::Response.json(
+                        { n => $calls },
+                        headers => { 'cache-control' => 'max-age=30' },
+                    );
+                },
+            },
+            '/api/big-text' => {
+                GET => sub ($req) {
+                    Flight::Response.text('z' x 2048);
+                },
+            },
+            '/api/small-text' => {
+                GET => sub ($req) {
+                    Flight::Response.text('tiny');
+                },
+            },
+            '/api/events' => {
+                GET => sub ($req) {
+                    my $stream = supply {
+                        emit "data: one\n\n";
+                        whenever Promise.in(0.3) {
+                            emit "data: two\n\n";
+                            done;
+                        }
+                    };
+                    Flight::Response.sse($stream);
+                },
+            },
+        }
+        END
+
+    # Nested component backend + Cro::HTTP::Router backend
+    $dir.add('components/nested/hello.backend.raku').spurt(q:to/END/);
+        use Cro::HTTP::Router;
+        route {
+            get -> 'hello' {
+                content 'application/json', '{"message":"Hello from Flight!"}';
+            }
+        }
+        END
+
+    return $dir.Str;
+}
+
+sub boot(%extra-env = {}) {
+    my $app-home = %extra-env<FLIGHT_APP_HOME> // make-app();
+    my %env = (
+        FLIGHT_MODE => 'production',
+        FLIGHT_LOGGING => 'false',
+        FLIGHT_CORS_ENABLED => 'false',
+        FLIGHT_SECURITY_ENABLED => 'false',
+        FLIGHT_COMPRESS_ENABLED => 'false',
+        FLIGHT_APP_HOME => $app-home,
+        FLIGHT_DIST_PATH => $app-home.IO.add('dist').Str,
+        |%extra-env,
+    );
+    %env<FLIGHT_APP_HOME> = $app-home;
+    my $cfg = load-config(%env);
+    my $server = open-flight($cfg, port => 0, hostname => '127.0.0.1');
+    @servers.push($server);
+    return ($server, "http://127.0.0.1:{$server.port}");
+}
+
+sub http-request(Str $method, Str $url, :%headers = {}, :$body) {
+    my $client = Cro::HTTP::Client.new;
+    my @hdrs = %headers.kv.map(-> $k, $v { $k => $v });
+    my %opts = headers => @hdrs;
+    %opts<body> = $body if $body.defined;
+    my $res;
+    try {
+        $res = await $client.request($method, $url, |%opts);
+        CATCH {
+            when X::Cro::HTTP::Error {
+                $res = $_.response;
+            }
+        }
+    }
+    return $res;
+}
+
+subtest 'healthz, Raku path-map routes, path params, POST JSON, exclude-paths, and Cro router', {
+    my ($server, $url) = boot();
+
+    my $health = http-request('GET', "$url/healthz");
+    is $health.status, 200, 'GET /healthz returns 200';
+    is (await $health.body-text), 'ok', 'GET /healthz body is ok';
+
+    my $ping = http-request('GET', "$url/api/ping", headers => { accept => 'application/json' });
+    is $ping.status, 200, 'GET /api/ping returns 200';
+    is-deeply from-json(await $ping.body-text), { ok => True }, 'GET /api/ping returns JSON';
+
+    my $echo = http-request('POST', "$url/api/echo",
+        headers => { 'content-type' => 'application/json' },
+        body => to-json({ name => 'ada' }),
+    );
+    is $echo.status, 200, 'POST /api/echo returns 200';
+    is-deeply from-json(await $echo.body-text), { received => { name => 'ada' } }, 'POST /api/echo parses JSON body';
+
+    my $user = http-request('GET', "$url/api/users/42");
+    is $user.status, 200, 'GET /api/users/:id returns 200';
+    is-deeply from-json(await $user.body-text), { id => '42' }, 'path param :id extracted';
+
+    my $hello = http-request('GET', "$url/hello");
+    is $hello.status, 200, 'GET /hello from Cro::HTTP::Router backend returns 200';
+    is-deeply from-json(await $hello.body-text), { message => 'Hello from Flight!' }, 'Cro router JSON matches';
+
+    my $ignored = http-request('GET', "$url/api/ignored");
+    is $ignored.status, 404, 'backend inside excluded node_modules is not mounted';
+
+    $server.stop;
+};
+
+subtest 'production SPA serves hashed assets, falls back to index.html, and blocks traversal', {
+    my ($server, $url) = boot();
+
+    my $asset = http-request('GET', "$url/assets/app.js");
+    is $asset.status, 200, 'GET /assets/app.js returns 200';
+    like ($asset.header('content-type') // ''), /javascript/, 'JS asset has javascript content-type';
+    like (await $asset.body-text), / 'export const x' /, 'JS asset body matches';
+
+    my $deep = http-request('GET', "$url/dashboard/deep", headers => { accept => 'text/html' });
+    is $deep.status, 200, 'SPA deep link returns 200';
+    like ($deep.header('content-type') // ''), / 'text/html' /, 'SPA fallback has text/html content-type';
+    like (await $deep.body-text), / 'flight-spa' /, 'SPA fallback serves index.html';
+
+    my $api-miss = http-request('GET', "$url/api/missing", headers => { accept => 'text/html' });
+    is $api-miss.status, 404, '/api/missing returns 404, not SPA fallback';
+    unlike (await $api-miss.body-text), / 'flight-spa' /, '/api/missing does not serve index.html';
+
+    my $file-miss = http-request('GET', "$url/missing.js", headers => { accept => 'text/html' });
+    is $file-miss.status, 404, 'file-like path /missing.js returns 404';
+
+    ok !safe-target('/tmp/dist', '/../secret.txt').defined, 'safe-target blocks ../ traversal';
+    is safe-target('/tmp/dist', '/assets/app.js'), '/tmp/dist/assets/app.js', 'safe-target allows normal asset path';
+
+    # Raw TCP traversal test without client URL normalization
+    my $sock = IO::Socket::INET.new(:host('127.0.0.1'), :port($server.port));
+    $sock.print("GET /%2e%2e/secret.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    my $raw = '';
+    while my $chunk = $sock.recv {
+        $raw ~= $chunk;
+    }
+    $sock.close;
+    like $raw, / ^ 'HTTP/1.1 ' [ '403' | '404' ] /, 'encoded traversal returns 403 or 404';
+    unlike $raw, / 'flight-spa' /, 'encoded traversal never serves index.html';
+
+    $server.stop;
+};
+
+subtest 'development mode does not serve dist/ static files', {
+    my ($server, $url) = boot({ FLIGHT_MODE => 'development' });
+    my $res = http-request('GET', "$url/assets/app.js");
+    is $res.status, 404, 'development mode does not serve dist/ assets';
+    $server.stop;
+};
+
+subtest 'security headers and HSTS', {
+    my ($server, $url) = boot({ FLIGHT_SECURITY_ENABLED => 'true', FLIGHT_HSTS => 'true' });
+    my $res = http-request('GET', "$url/api/ping");
+    is $res.status, 200, 'request succeeds with security headers';
+    is $res.header('x-content-type-options'), 'nosniff', 'x-content-type-options set';
+    is $res.header('x-frame-options'), 'SAMEORIGIN', 'x-frame-options set';
+    is $res.header('x-dns-prefetch-control'), 'off', 'x-dns-prefetch-control set';
+    is $res.header('referrer-policy'), 'no-referrer', 'referrer-policy set';
+    is $res.header('cross-origin-opener-policy'), 'same-origin', 'COOP set';
+    is $res.header('origin-agent-cluster'), '?1', 'origin-agent-cluster set';
+    like ($res.header('strict-transport-security') // ''), / 'max-age=15552000; includeSubDomains' /, 'HSTS set when enabled';
+    $server.stop;
+};
+
+subtest 'CORS headers and OPTIONS preflight', {
+    my ($server, $url) = boot({
+        FLIGHT_CORS_ENABLED => 'true',
+        FLIGHT_CORS_CREDENTIALS => 'true',
+    });
+
+    my $preflight = http-request('OPTIONS', "$url/api/ping", headers => {
+        origin => 'https://app.example.com',
+        'access-control-request-headers' => 'content-type, authorization',
+    });
+    is $preflight.status, 204, 'OPTIONS preflight returns 204';
+    is $preflight.header('access-control-allow-origin'), 'https://app.example.com', 'echoes origin when credentials enabled';
+    is $preflight.header('access-control-allow-credentials'), 'true', 'credentials header set';
+    is $preflight.header('access-control-allow-headers'), 'content-type, authorization', 'echoes requested headers';
+    is $preflight.header('vary'), 'Origin', 'Vary: Origin set when origin is not *';
+
+    my $get = http-request('GET', "$url/api/ping", headers => { origin => 'https://app.example.com' });
+    is $get.status, 200, 'GET succeeds with CORS';
+    is $get.header('access-control-allow-origin'), 'https://app.example.com', 'CORS header on GET response';
+
+    $server.stop;
+};
+
+subtest 'rate limit uses peer address unless proxy is trusted', {
+    my %shared = (
+        FLIGHT_RATE_LIMIT_MAX => '1',
+        FLIGHT_RATE_LIMIT_DURATION_MS => '60000',
+    );
+    my ($locked, $locked-url) = boot(%shared);
+    my $first = http-request('GET', "$locked-url/api/ping", headers => { 'x-forwarded-for' => '203.0.113.5' });
+    my $spoofed = http-request('GET', "$locked-url/api/ping", headers => { 'x-forwarded-for' => '203.0.113.9' });
+    is $first.status, 200, 'first request allowed';
+    is $spoofed.status, 429, 'spoofed X-Forwarded-For ignored when trustProxy is off';
+    ok $spoofed.header('retry-after').defined, '429 includes Retry-After header';
+    $locked.stop;
+
+    my ($trusted, $trusted-url) = boot(%( |%shared, FLIGHT_TRUST_PROXY => '1' ));
+    my $from-a = http-request('GET', "$trusted-url/api/ping", headers => { 'x-forwarded-for' => '203.0.113.5' });
+    my $from-b = http-request('GET', "$trusted-url/api/ping", headers => { 'x-forwarded-for' => '203.0.113.9' });
+    is $from-a.status, 200, 'client A allowed when trustProxy is on';
+    is $from-b.status, 200, 'client B allowed when trustProxy is on';
+    $trusted.stop;
+};
+
+subtest 'rate limiter counts every route and returns 429 past limit', {
+    is-deeply load-config({}).rate-limit.include-prefixes.List, (), 'includePrefixes empty by default';
+
+    my ($server, $url) = boot({ FLIGHT_RATE_LIMIT_MAX => '3' });
+    is http-request('GET', "$url/api/ping").status, 200, 'request 1 allowed';
+    is http-request('GET', "$url/hello").status, 200, 'request 2 allowed';
+    my $third = http-request('GET', "$url/api/users/1");
+    is $third.status, 200, 'request 3 allowed';
+    is $third.header('x-ratelimit-remaining'), '0', 'remaining reaches 0 on 3rd request';
+
+    for '/api/ping', '/hello', '/nowhere' -> $p {
+        is http-request('GET', "$url$p").status, 429, "request to $p over limit returns 429";
+    }
+    # /healthz bypasses middleware and stays 200
+    is http-request('GET', "$url/healthz").status, 200, '/healthz is not rate limited';
+    $server.stop;
+};
+
+subtest 'FLIGHT_RATE_LIMIT_INCLUDE_PREFIXES scopes limiter', {
+    is-deeply load-config({ FLIGHT_RATE_LIMIT_INCLUDE_PREFIXES => 'api, /v1' }).rate-limit.include-prefixes.List,
+        ('/api', '/v1'), 'includePrefixes parsed and normalized';
+
+    my ($server, $url) = boot({ FLIGHT_RATE_LIMIT_MAX => '1', FLIGHT_RATE_LIMIT_INCLUDE_PREFIXES => '/api' });
+    is http-request('GET', "$url/api/ping").status, 200, 'first /api request allowed';
+    is http-request('GET', "$url/api/ping").status, 429, 'second /api request limited';
+    for ^3 {
+        my $open = http-request('GET', "$url/hello");
+        is $open.status, 200, '/hello outside includePrefixes stays open';
+        ok !$open.header('x-ratelimit-limit').defined, '/hello carries no rate limit headers';
+    }
+    $server.stop;
+};
+
+subtest 'static assets do not consume the API rate limit', {
+    my ($server, $url) = boot({ FLIGHT_RATE_LIMIT_MAX => '1' });
+    is http-request('GET', "$url/assets/app.js").status, 200, 'static asset 1 succeeds';
+    is http-request('GET', "$url/assets/app.js").status, 200, 'static asset 2 succeeds';
+    is http-request('GET', "$url/api/ping").status, 200, 'API budget untouched by static assets';
+    is http-request('GET', "$url/api/ping").status, 429, 'second API request limited';
+    $server.stop;
+};
+
+subtest 'sessions round-trip through memory and through Redis', {
+    for {}, { FLIGHT_REDIS_URL => 'redis://127.0.0.1:6379' } -> %extra {
+        my $label = %extra<FLIGHT_REDIS_URL> ?? 'Redis' !! 'memory';
+        my ($server, $url) = boot(%( FLIGHT_SESSION_SECRET => 'test-secret', |%extra ));
+
+        my $login = http-request('POST', "$url/api/login");
+        is $login.status, 200, "[$label] login succeeds";
+        my $set-cookie = $login.header('set-cookie');
+        ok $set-cookie.defined && $set-cookie.contains('flight.sid='), "[$label] set-cookie issued";
+        my $cookie-pair = $set-cookie.split(';')[0];
+
+        my $me = http-request('GET', "$url/api/me", headers => { cookie => $cookie-pair });
+        is-deeply from-json(await $me.body-text), { user => 'ada' }, "[$label] session restored";
+
+        my $tampered = http-request('GET', "$url/api/me", headers => { cookie => "$cookie-pair" ~ 'tampered' });
+        is-deeply from-json(await $tampered.body-text), { user => Nil }, "[$label] tampered cookie rejected";
+
+        my $anon = http-request('GET', "$url/api/me");
+        is-deeply from-json(await $anon.body-text), { user => Nil }, "[$label] anonymous request has no user";
+        ok !$anon.header('set-cookie').defined, "[$label] anonymous request gets no cookie";
+
+        my $logout = http-request('POST', "$url/api/logout", headers => { cookie => $cookie-pair });
+        is $logout.status, 200, "[$label] logout succeeds";
+        like ($logout.header('set-cookie') // ''), / 'Max-Age=0' /, "[$label] logout expires cookie";
+
+        my $after = http-request('GET', "$url/api/me", headers => { cookie => $cookie-pair });
+        is-deeply from-json(await $after.body-text), { user => Nil }, "[$label] session deleted after logout";
+
+        $server.stop;
+    }
+};
+
+subtest 'Redis store degrades gracefully to in-memory when Redis is unreachable', {
+    my $store = create-store('redis://127.0.0.1:1', 'test-degrade');
+    $store.set('k', 'v', 60);
+    is $store.get('k'), 'v', 'degraded store reads back written value from memory';
+    $store.del('k');
+    ok !$store.get('k').defined, 'degraded store deletes from memory';
+};
+
+subtest 'opt-in response cache serves second GET from store (memory and Redis)', {
+    for {}, { FLIGHT_REDIS_URL => 'redis://127.0.0.1:6379' } -> %extra {
+        my $label = %extra<FLIGHT_REDIS_URL> ?? 'Redis' !! 'memory';
+        my ($server, $url) = boot(%( FLIGHT_CACHE_ENABLED => 'true', |%extra ));
+
+        # Use a unique query param per run so Redis doesn't collide across subtests
+        my $q = "run={now.Rat.Num.fmt('%.6f')}";
+        my $miss = http-request('GET', "$url/api/cached?$q", headers => { accept => 'application/json' });
+        is $miss.header('x-flight-cache'), 'MISS', "[$label] first GET is MISS";
+        my $first-n = from-json(await $miss.body-text)<n>;
+
+        my $hit = http-request('GET', "$url/api/cached?$q", headers => { accept => 'application/json' });
+        is $hit.header('x-flight-cache'), 'HIT', "[$label] second GET is HIT";
+        is from-json(await $hit.body-text)<n>, $first-n, "[$label] cached response body reused";
+
+        $server.stop;
+    }
+};
+
+subtest 'gzip compresses bodies above threshold and never buffers SSE', {
+    my ($server, $url) = boot({
+        FLIGHT_COMPRESS_ENABLED => 'true',
+        FLIGHT_COMPRESS_THRESHOLD => '1024',
+        FLIGHT_SECURITY_ENABLED => 'true',
+        FLIGHT_CORS_ENABLED => 'true',
+    });
+
+    # Large text body is gzipped
+    my $big = http-request('GET', "$url/api/big-text", headers => { 'accept-encoding' => 'gzip' });
+    is $big.status, 200, 'big text returns 200';
+    is $big.header('content-encoding'), 'gzip', 'big text has content-encoding: gzip';
+    like ($big.header('vary') // ''), / 'Accept-Encoding' /, 'Vary includes Accept-Encoding';
+    my $raw-blob = await $big.body-blob;
+    ok $raw-blob.bytes < 2048, 'gzipped payload is smaller than 2048 bytes';
+    my $tmp-gz = make-temp-dir('flight-gz-').add('body.gz');
+    $tmp-gz.spurt($raw-blob);
+    my $proc = run('gzip', '-dc', $tmp-gz.Str, :out);
+    is $proc.exitcode, 0, 'gzip -dc decompresses payload cleanly';
+    my $plain = $proc.out.slurp(:close);
+    is $plain, ('z' x 2048), 'gzipped body decompresses to exact original text';
+
+    # Small text body below threshold is not gzipped
+    my $small = http-request('GET', "$url/api/small-text", headers => { 'accept-encoding' => 'gzip' });
+    is $small.status, 200, 'small text returns 200';
+    ok !$small.header('content-encoding').defined, 'small text below threshold is not gzipped';
+    is (await $small.body-text), 'tiny', 'small text body intact';
+
+    # SSE streams chunks immediately without gzip buffering
+    my $t0 = now;
+    my $sse = await Cro::HTTP::Client.get("$url/api/events", headers => [
+        accept => 'text/event-stream',
+        'accept-encoding' => 'gzip',
+    ]);
+    is $sse.status, 200, 'SSE returns 200';
+    like ($sse.header('content-type') // ''), / 'text/event-stream' /, 'SSE content-type set';
+    is $sse.header('x-content-type-options'), 'nosniff', 'SSE includes security headers';
+    ok !$sse.header('content-encoding').defined, 'SSE is never gzipped';
+
+    my @chunks;
+    my @times-ms;
+    react {
+        whenever $sse.body-byte-stream -> $blob {
+            @chunks.push($blob.decode('utf-8'));
+            @times-ms.push(((now - $t0) * 1000).Int);
+        }
+    }
+    my $joined = @chunks.join;
+    like $joined, / 'data: one' /, 'SSE delivered first event';
+    like $joined, / 'data: two' /, 'SSE delivered second event';
+    ok @chunks.elems >= 2, 'SSE arrived as multiple streamed chunks';
+    ok @times-ms[0] < 250, "first SSE chunk arrived before 300ms delay ({@times-ms[0]}ms)";
+
+    $server.stop;
+};
+
+subtest 'FLIGHT_IDLE_TIMEOUT defaults to 10 and clamps to 255', {
+    is load-config({}).idle-timeout, 10, 'default is 10';
+    is load-config({ FLIGHT_IDLE_TIMEOUT => '0' }).idle-timeout, 0, '0 disables';
+    is load-config({ FLIGHT_IDLE_TIMEOUT => '0.0' }).idle-timeout, 0, '0.0 disables';
+    is load-config({ FLIGHT_IDLE_TIMEOUT => '0.5' }).idle-timeout, 1, '0.5 rounds up to 1';
+    is load-config({ FLIGHT_IDLE_TIMEOUT => '1.2' }).idle-timeout, 2, '1.2 rounds up to 2';
+    is load-config({ FLIGHT_IDLE_TIMEOUT => '30' }).idle-timeout, 30, '30 kept';
+    is load-config({ FLIGHT_IDLE_TIMEOUT => '999' }).idle-timeout, 255, '999 clamped to 255';
+    is load-config({ FLIGHT_IDLE_TIMEOUT => '-5' }).idle-timeout, 10, 'negative falls back to 10';
+    is load-config({ FLIGHT_IDLE_TIMEOUT => 'nope' }).idle-timeout, 10, 'non-numeric falls back to 10';
+    is load-config({ FLIGHT_IDLE_TIMEOUT => '' }).idle-timeout, 10, 'empty falls back to 10';
+};
+
+done-testing;
