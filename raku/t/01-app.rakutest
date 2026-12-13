@@ -1,6 +1,5 @@
 use v6.d;
 use Test;
-use Compress::Zlib;
 use Cro::HTTP::Client;
 use File::Directory::Tree;
 use JSON::Fast;
@@ -416,9 +415,11 @@ subtest 'gzip compresses bodies above threshold and never buffers SSE', {
     like ($big.header('vary') // ''), / 'Accept-Encoding' /, 'Vary includes Accept-Encoding';
     my $raw-blob = await $big.body-blob;
     ok $raw-blob.bytes < 2048, 'gzipped payload is smaller than 2048 bytes';
-    my $inflater = Compress::Zlib::Stream.new(:gzip);
-    my $plain = $inflater.inflate($raw-blob).decode('utf-8');
-    $inflater.finish;
+    my $tmp-gz = make-temp-dir('flight-gz-').add('body.gz');
+    $tmp-gz.spurt($raw-blob);
+    my $proc = run('gzip', '-dc', $tmp-gz.Str, :out);
+    is $proc.exitcode, 0, 'gzip -dc decompresses payload cleanly';
+    my $plain = $proc.out.slurp(:close);
     is $plain, ('z' x 2048), 'gzipped body decompresses to exact original text';
 
     # Small text body below threshold is not gzipped
